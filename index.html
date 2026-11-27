@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Virtual Flower Garden</title>
+<style>
+  :root { --ink:#1d1428; --petal:#f6c5d8; --leaf:#7fb069; --paper:#fff7ef; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--ink); color:var(--paper);
+    font-family:"Trebuchet MS",system-ui,sans-serif; display:grid; place-items:center; overflow:hidden; }
+  #stage { position:relative; width:min(100vw, calc(100vh * 4 / 3)); aspect-ratio:4/3; background:#000; }
+  video, canvas { position:absolute; inset:0; width:100%; height:100%; }
+  video { object-fit:cover; transform:scaleX(-1); filter:brightness(.55) saturate(.8); transition:filter .8s; }
+  #stage.night video { filter:brightness(.16) saturate(.6); }
+  #hud { position:absolute; left:12px; right:12px; bottom:12px; display:flex; gap:8px; align-items:center;
+    flex-wrap:wrap; font-size:14px; }
+  #hud span { background:rgba(29,20,40,.6); padding:6px 10px; border-radius:8px; margin-right:auto; }
+  #hud button { padding:7px 14px; font-size:13px; background:rgba(246,197,216,.9); }
+  #hud button[aria-pressed="true"] { background:var(--leaf); }
+  #start { position:absolute; inset:0; display:grid; place-content:center; gap:14px; text-align:center;
+    background:var(--ink); padding:24px; z-index:5; }
+  #start h1 { margin:0; font-size:clamp(26px,5vw,44px); font-weight:600; color:var(--petal); }
+  #start p { margin:0; max-width:34ch; line-height:1.5; }
+  button { font:inherit; padding:12px 22px; border:0; border-radius:999px; background:var(--petal);
+    color:var(--ink); font-weight:700; cursor:pointer; justify-self:center; }
+  button:focus-visible { outline:3px solid var(--leaf); outline-offset:3px; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="stage">
+  <video id="cam" playsinline muted></video>
+  <canvas id="gl"></canvas>
+  <div id="hud">
+    <span>1 finger daisy, 2 tulip, 3 lotus, open hand sunflower. Fist wilts. Wave for wind.</span>
+    <button id="night" aria-pressed="false">Night garden</button>
+    <button id="sound" aria-pressed="true">Sound on</button>
+    <button id="photo">Save photo</button>
+    <button id="rec" aria-pressed="false">Record</button>
+  </div>
+  <div id="start">
+    <h1>Virtual Flower Garden</h1>
+    <p>Grow flowers with your fingertip. Your webcam stays on your device.</p>
+    <button id="go">Start camera</button>
+    <p id="msg"></p>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from "three";
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const stage = document.getElementById("stage");
+const video = document.getElementById("cam");
+const canvas = document.getElementById("gl");
+const msg = document.getElementById("msg");
+
+/* ---------- Scene (1 world unit = 1 pixel) ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas, alpha:true, antialias:true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, -10, 10);
+let W = 1, H = 1;
+function resize() {
+  W = stage.clientWidth; H = stage.clientHeight;
+  renderer.setSize(W, H, false);
+  camera.left = -W / 2; camera.right = W / 2; camera.top = H / 2; camera.bottom = -H / 2;
+  camera.updateProjectionMatrix();
+}
+addEventListener("resize", resize); resize();
+
+/* ---------- Shaders ---------- */
+const glow = { value: 0 };                       // shared: night mode raises it
+
+const petalVS = `varying vec2 vUv;
+void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+const petalFS = `uniform vec3 uColor; uniform float uGlow; varying vec2 vUv;
+void main(){
+  float r = distance(vUv, vec2(0.5)) * 2.0;
+  vec3 c = mix(uColor * 1.3, uColor * 0.78, smoothstep(0.0, 1.0, r));   // light core, deeper edge
+  c += uColor * uGlow * (1.0 - r);                                       // night glow
+  gl_FragColor = vec4(c, smoothstep(1.0, 0.82, r) * 0.96);
+  #include <colorspace_fragment>
+}`;
+
+const sparkVS = `attribute vec3 aColor; attribute float aSize; attribute float aAlpha;
+varying vec3 vColor; varying float vAlpha;
+void main(){ vColor = aColor; vAlpha = aAlpha; gl_PointSize = aSize;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+const sparkFS = `varying vec3 vColor; varying float vAlpha;
+void main(){
+  float d = length(gl_PointCoord - 0.5);
+  float a = smoothstep(0.5, 0.0, d); a *= a;
+  gl_FragColor = vec4(vColor, a * vAlpha);
+  #include <colorspace_fragment>
+}`;
+
+/* ---------- Particles (pollen, sparkles, falling petals) ---------- */
+const N = 800;
+const pos = new Float32Array(N * 3), col = new Float32Array(N * 3);
+const size = new Float32Array(N), alpha = new Float32Array(N);
+const P = Array.from({ length: N }, () => ({ vx:0, vy:0, g:0, age:1, life:1, s:1, ph:0 }));
+const pGeo = new THREE.BufferGeometry();
+pGeo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+pGeo.setAttribute("aColor", new THREE.BufferAttribute(col, 3));
+pGeo.setAttribute("aSize", new THREE.BufferAttribute(size, 1));
+pGeo.setAttribute("aAlpha", new THREE.BufferAttribute(alpha, 1));
+const points = new THREE.Points(pGeo, new THREE.ShaderMaterial({
+  vertexShader: sparkVS, fragmentShader: sparkFS, transparent:true, depthWrite:false, blending:THREE.AdditiveBlending
+}));
+points.frustumCulled = false; points.position.z = 2;
+scene.add(points);
+
+let cursor = 0;
+const tmp = new THREE.Color();
+function emit(x, y, vx, vy, hex, s, life, g) {
+  const i = cursor++ % N, p = P[i];
+  Object.assign(p, { vx, vy, g, age:0, life, s, ph:Math.random() * 6.28 });
+  pos[i*3] = x; pos[i*3+1] = y;
+  tmp.set(hex); col[i*3] = tmp.r; col[i*3+1] = tmp.g; col[i*3+2] = tmp.b;
+}
+function updateParticles(dt, t) {
+  for (let i = 0; i < N; i++) {
+    const p = P[i];
+    if (p.age >= p.life) { alpha[i] = 0; continue; }
+    p.age += dt;
+    p.vy += p.g * dt;                                  // g<0 falls, g>0 floats up
+    pos[i*3]   += p.vx * dt + Math.sin(t * 0.003 + p.ph) * 0.35;
+    pos[i*3+1] += p.vy * dt;
+    const k = 1 - p.age / p.life;
+    alpha[i] = k; size[i] = p.s * (0.4 + 0.6 * k) * renderer.getPixelRatio();
+  }
+  pGeo.attributes.position.needsUpdate = true; pGeo.attributes.aAlpha.needsUpdate = true;
+  pGeo.attributes.aSize.needsUpdate = true; pGeo.attributes.aColor.needsUpdate = true;
+}
+
+/* ---------- Flowers ---------- */
+const PALETTE = [0xf6a6c1, 0xffd166, 0xc59bf0, 0xfff1e6, 0xff8fa3, 0x9bd1ff];
+const BROWN = new THREE.Color(0x6b4a2f);
+const petalGeo = new THREE.CircleGeometry(1, 24);
+const centerGeo = new THREE.CircleGeometry(1, 24);
+const stemGeo = new THREE.PlaneGeometry(1, 1);
+const flowers = [];
+const MAX_FLOWERS = 120;
+
+const TYPES = [
+  { size:42, center:0.3,  cc:0xffb703, layers:[{ n:8, pw:0.34, ph:0.72, off:0.72 }] },                                   // daisy
+  { size:40, center:0.18, cc:0xffd166, layers:[{ n:5, pw:0.5,  ph:0.85, off:0.55 }] },                                   // tulip
+  { size:48, center:0.2,  cc:0xfff3b0, color:0xff9ec4, layers:[{ n:9, pw:0.3, ph:0.95, off:0.95 }, { n:9, pw:0.28, ph:0.65, off:0.62, rot:0.35 }] }, // lotus
+  { size:58, center:0.5,  cc:0x5a3825, color:0xffc107, layers:[{ n:20, pw:0.14, ph:0.8, off:0.85 }] }                     // sunflower
+];
+
+function makeFlower(x, y, type) {
+  const g = new THREE.Group();
+  g.position.set(x, y, 0);
+  const cfg = TYPES[type];
+  const hex = cfg.color ?? PALETTE[Math.floor(Math.random() * PALETTE.length)];
+  const base = new THREE.Color(hex);
+  const petalMat = new THREE.ShaderMaterial({
+    vertexShader: petalVS, fragmentShader: petalFS, transparent:true,
+    uniforms: { uColor:{ value: base.clone() }, uGlow: glow }
+  });
+  const stem = new THREE.Mesh(stemGeo, new THREE.MeshBasicMaterial({ color: 0x7fb069 }));
+  stem.position.z = -1; g.add(stem);
+
+  const pivots = [];
+  cfg.layers.forEach((L, li) => {
+    for (let i = 0; i < L.n; i++) {
+      const pivot = new THREE.Group();
+      pivot.rotation.z = (i / L.n) * Math.PI * 2 + (L.rot || 0);
+      const petal = new THREE.Mesh(petalGeo, petalMat);
+      petal.scale.set(L.pw, L.ph, 1); petal.position.set(0, L.off, li * 0.1);
+      pivot.add(petal); g.add(pivot); pivots.push(pivot);
+    }
+  });
+  const center = new THREE.Mesh(centerGeo, new THREE.MeshBasicMaterial({ color: cfg.cc }));
+  center.scale.set(cfg.center, cfg.center, 1); center.position.z = 0.5; g.add(center);
+
+  g.userData = { growth:0, target:1, sway:0, size: cfg.size * (0.7 + Math.random() * 0.6), base, petalMat, pivots, stem,
+                 phase: Math.random() * 6.28, spin: (Math.random() - 0.5) * 0.004, hex };
+  scene.add(g); flowers.push(g);
+  if (flowers.length > MAX_FLOWERS) {
+    const old = flowers.shift(); scene.remove(old); old.userData.petalMat.dispose();
+  }
+  for (let i = 0; i < 14; i++) {                        // pollen burst on bloom
+    const a = Math.random() * 6.28, v = 20 + Math.random() * 60;
+    emit(x, y, Math.cos(a) * v, Math.sin(a) * v + 20, 0xffe08a, 7 + Math.random() * 8, 1.2 + Math.random(), 10);
+  }
+}
+
+function updateFlowers(t) {
+  for (const f of flowers) {
+    const d = f.userData;
+    d.growth += (d.target - d.growth) * 0.07;
+    const grow = d.growth;
+    f.scale.setScalar(d.size * (0.12 + 0.88 * grow));
+    f.rotation.z += d.spin + d.sway + Math.sin(t * 0.0012 + d.phase) * 0.0015; d.sway *= 0.94;
+    for (const p of d.pivots) p.scale.set(1, 0.45 + 0.55 * grow, 1);
+    d.petalMat.uniforms.uColor.value.copy(d.base).lerp(BROWN, (1 - grow) * 0.85);
+    d.stem.scale.set(0.08, 1.6 * grow + 0.2, 1);
+    d.stem.position.y = -(0.8 * grow + 0.1) - 0.9;
+    if (d.target < 0.3 && grow > 0.3 && Math.random() < 0.04) {   // wilting flowers shed petals
+      emit(f.position.x, f.position.y, (Math.random() - 0.5) * 30, -10, d.hex, 9 + Math.random() * 6, 2.2, -90);
+    }
+  }
+}
+
+/* ---------- Sound ---------- */
+let ac = null, recDest = null, soundOn = true, lastChime = 0;
+const NOTES = [523.25, 587.33, 659.25, 783.99, 880];     // pentatonic: always sounds pleasant
+function chime() {
+  const now = performance.now();
+  if (!ac || !soundOn || now - lastChime < 140) return;
+  lastChime = now;
+  const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+  o.type = "sine"; o.frequency.value = NOTES[Math.floor(Math.random() * 5)] * (Math.random() < 0.3 ? 2 : 1);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.07, t + 0.02);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 1.2);
+  o.connect(g); g.connect(ac.destination); if (recDest) g.connect(recDest);
+  o.start(t); o.stop(t + 1.3);
+}
+
+/* ---------- Hand tracking ---------- */
+let landmarker = null, lastSpawn = null, lastVideoTime = -1;
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function openness(lm) {                                 // 0 = fist, 1 = open hand
+  const palm = dist(lm[0], lm[9]);
+  const avg = [8, 12, 16, 20].map(i => dist(lm[i], lm[0]) / palm).reduce((a, b) => a + b) / 4;
+  return Math.min(1, Math.max(0, (avg - 1.1) / 0.8));
+}
+const toWorld = p => ({ x: (0.5 - p.x) * W, y: (0.5 - p.y) * H });
+
+const prevPalm = [];
+function countFingers(lm) {                             // extended fingers, thumb excluded
+  let n = 0;
+  for (const [tip, pip] of [[8, 6], [12, 10], [16, 14], [20, 18]])
+    if (dist(lm[tip], lm[0]) > dist(lm[pip], lm[0]) * 1.08) n++;
+  return n;
+}
+function trackHands(now) {
+  if (!landmarker || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const hands = landmarker.detectForVideo(video, now).landmarks;
+  prevPalm.length = hands.length;
+  hands.forEach((lm, hi) => {
+    const fingers = countFingers(lm), open = openness(lm);
+    const palm = toWorld(lm[9]), tip = toWorld(lm[8]);
+    const prev = prevPalm[hi]; prevPalm[hi] = palm;
+    const vx = prev ? palm.x - prev.x : 0, vy = prev ? palm.y - prev.y : 0, speed = Math.hypot(vx, vy);
+    for (const f of flowers) {
+      const near = Math.hypot(f.position.x - palm.x, f.position.y - palm.y);
+      if (near < 220) f.userData.target = fingers === 0 ? Math.min(open, 0.15) : 1;
+      if (near < 170 && speed > 6) {                    // wind: moving your hand sways nearby flowers
+        const d = f.userData;
+        d.sway = Math.max(-0.12, Math.min(0.12, d.sway + vx * 0.0012));
+        if (speed > 25 && Math.random() < 0.1) emit(f.position.x, f.position.y, vx * 3, vy * 3 + 20, 0xffe08a, 8, 1, 10);
+      }
+    }
+    if (fingers > 0) {
+      emit(tip.x, tip.y, (Math.random() - 0.5) * 40, (Math.random() - 0.5) * 40, 0xfff1c9, 8 + Math.random() * 6, 0.7, 0);
+      if (!lastSpawn || Math.hypot(tip.x - lastSpawn.x, tip.y - lastSpawn.y) > 48) {
+        makeFlower(tip.x, tip.y, fingers - 1);          // 1 daisy, 2 tulip, 3 lotus, 4 sunflower
+        chime(); lastSpawn = tip;
+      }
+    }
+  });
+}
+
+/* ---------- Controls ---------- */
+const nightBtn = document.getElementById("night"), soundBtn = document.getElementById("sound");
+let night = false;
+nightBtn.onclick = () => {
+  night = !night; stage.classList.toggle("night", night);
+  nightBtn.setAttribute("aria-pressed", night);
+};
+soundBtn.onclick = () => {
+  soundOn = !soundOn; soundBtn.setAttribute("aria-pressed", soundOn);
+  soundBtn.textContent = soundOn ? "Sound on" : "Sound off";
+};
+function drawComposite(x, w, h) {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 960;
+  const sc = Math.max(w / vw, h / vh), dw = vw * sc, dh = vh * sc;
+  x.save(); x.translate(w, 0); x.scale(-1, 1);
+  x.filter = night ? "brightness(.16) saturate(.6)" : "brightness(.55) saturate(.8)";
+  x.drawImage(video, (w - dw) / 2, (h - dh) / 2, dw, dh);
+  x.restore(); x.filter = "none";
+  x.drawImage(canvas, 0, 0, w, h);
+}
+function download(url, name) { const a = document.createElement("a"); a.download = name; a.href = url; a.click(); }
+
+document.getElementById("photo").onclick = () => {
+  const c = document.createElement("canvas"); c.width = 1280; c.height = 960;
+  renderer.render(scene, camera); drawComposite(c.getContext("2d"), c.width, c.height);
+  download(c.toDataURL("image/png"), "my-flower-garden.png");
+};
+
+const recBtn = document.getElementById("rec");
+const recCanvas = Object.assign(document.createElement("canvas"), { width:1280, height:960 });
+const recCtx = recCanvas.getContext("2d");
+let recorder = null, chunks = [];
+recBtn.onclick = () => {
+  if (recorder) { recorder.stop(); return; }
+  const stream = recCanvas.captureStream(30);
+  if (recDest) recDest.stream.getAudioTracks().forEach(t => stream.addTrack(t));
+  const mime = ["video/mp4;codecs=avc1", "video/webm;codecs=vp9,opus", "video/webm"].find(m => MediaRecorder.isTypeSupported(m));
+  recorder = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 6e6 } : {});
+  chunks = [];
+  recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = () => {
+    const type = recorder.mimeType, ext = type.includes("mp4") ? "mp4" : "webm";
+    download(URL.createObjectURL(new Blob(chunks, { type })), "flower-garden." + ext);
+    recorder = null; recBtn.textContent = "Record"; recBtn.setAttribute("aria-pressed", "false");
+  };
+  recorder.start(); recBtn.textContent = "Stop and save"; recBtn.setAttribute("aria-pressed", "true");
+};
+
+/* ---------- Start ---------- */
+let lastT = 0;
+async function start() {
+  msg.textContent = "Loading hand tracking...";
+  try {
+    ac = new (window.AudioContext || window.webkitAudioContext)();
+    recDest = ac.createMediaStreamDestination();
+    const stream = await navigator.mediaDevices.getUserMedia({ video:{ width:1280, height:960 } });
+    video.srcObject = stream; await video.play();
+    const fileset = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker = await HandLandmarker.createFromOptions(fileset, {
+      baseOptions:{ modelAssetPath:"https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate:"GPU" },
+      runningMode:"VIDEO", numHands:2
+    });
+    document.getElementById("start").remove();
+    renderer.setAnimationLoop(t => {
+      const dt = Math.min(0.05, (t - lastT) / 1000); lastT = t;
+      glow.value += ((night ? 0.55 : 0) - glow.value) * 0.05;
+      trackHands(t); updateFlowers(t); updateParticles(dt, t);
+      renderer.render(scene, camera);
+      if (recorder) drawComposite(recCtx, recCanvas.width, recCanvas.height);
+    });
+  } catch (e) {
+    msg.textContent = "Could not start: " + e.message + ". Run this page from localhost and allow camera access.";
+  }
+}
+document.getElementById("go").addEventListener("click", start);
+</script>
+</body>
+</html>
