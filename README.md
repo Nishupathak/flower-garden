@@ -4,8 +4,8 @@ Grow a garden with your bare hands. Point your webcam at yourself, extend your f
 
 Everything runs in your browser. No install, no backend, no account.
 
-<!-- Add your demo here -->
-<!-- ![Demo](demo.gif) -->
+# Demo 
+<video controls src="fingertip-garden-1.mp4" title="Title"></video>
 
 ## Features
 
