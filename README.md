@@ -89,22 +89,8 @@ All of these are in `script.js`:
 
 Your webcam video stays on your device. It is processed locally in the browser and is never uploaded or stored anywhere.
 
-## Roadmap
-
-- True 3D flowers with lighting
-- Smile-activated flower crown using face tracking
-- Voice commands ("make it rain")
-- Shareable garden links
-
 ## Built with
 
 - [MediaPipe Tasks Vision](https://www.npmjs.com/package/@mediapipe/tasks-vision)
 - HTML, CSS and vanilla JavaScript (Canvas 2D)
 
-## License
-
-MIT. Add a `LICENSE` file if you want to publish under it.
-
-## Author
-
-Built by **YOUR NAME**. If you make something with it, share it and tag me.
