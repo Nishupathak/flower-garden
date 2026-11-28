@@ -1,0 +1,16 @@
+:root { --ink:#14101f; --petal:#f6c5d8; --leaf:#7fb069; --paper:#fff7ef; }
+* { box-sizing:border-box; }
+html,body { margin:0; height:100%; background:var(--ink); color:var(--paper);
+  font-family:"Trebuchet MS",system-ui,sans-serif; display:grid; place-items:center; overflow:hidden; }
+#stage { position:relative; width:min(100vw, calc(100vh * 4 / 3)); aspect-ratio:4/3; background:#000; }
+video, canvas { position:absolute; inset:0; width:100%; height:100%; }
+video { object-fit:cover; transform:scaleX(-1); filter:brightness(.7) saturate(.9); }
+#hud { position:absolute; left:12px; right:12px; top:12px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:13px; }
+#hud span { background:rgba(20,16,31,.6); padding:6px 10px; border-radius:8px; margin-right:auto; }
+#hud button { padding:7px 14px; font-size:13px; background:rgba(246,197,216,.92); }
+#hud button[aria-pressed="true"] { background:var(--leaf); }
+#start { position:absolute; inset:0; display:grid; place-content:center; gap:14px; text-align:center; background:var(--ink); padding:24px; z-index:5; }
+#start h1 { margin:0; font-size:clamp(26px,5vw,44px); font-weight:600; color:var(--petal); }
+#start p { margin:0; max-width:36ch; line-height:1.5; }
+button { font:inherit; padding:12px 22px; border:0; border-radius:999px; background:var(--petal); color:var(--ink); font-weight:700; cursor:pointer; justify-self:center; }
+button:focus-visible { outline:3px solid var(--leaf); outline-offset:3px; }
